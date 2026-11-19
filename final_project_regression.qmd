@@ -1,0 +1,362 @@
+---
+title: "Final Project: Life Expectancy Regression"
+author: "Sharvari"
+format: pdf
+---
+
+```{r}
+#| label: libraries
+#| message: false
+library(tidyverse)
+library(tidymodels)
+library(glmnet)
+library(ranger)
+```
+
+# Load the data
+
+```{r}
+#| label: load-data
+gm <- read_csv("gapminder_final_F26.csv")
+
+dim(gm)
+glimpse(gm)
+```
+
+```{r}
+#| label: missing-response
+gm |> filter(is.na(life_exp)) |> select(geo, name)
+
+gm <- gm |> filter(!is.na(life_exp))
+nrow(gm)
+```
+
+# EDA
+
+## Missing values
+
+```{r}
+#| label: missing-table
+tibble(
+  variable    = names(gm),
+  n_missing   = colSums(is.na(gm)),
+  pct_missing = round(100 * n_missing / nrow(gm), 1)
+) |>
+  arrange(desc(n_missing))
+```
+
+```{r}
+#| label: missing-plot
+tibble(variable = names(gm),
+       pct_missing = 100 * colSums(is.na(gm)) / nrow(gm)) |>
+  filter(pct_missing > 0) |>
+  ggplot(aes(x = pct_missing, y = reorder(variable, pct_missing))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = 20, linetype = "dashed", color = "red") +
+  labs(title = "Percent missing by variable",
+       x = "% of countries missing", y = "Variable")
+```
+
+## Which variables need to be logged
+
+```{r}
+#| label: response-hist
+ggplot(gm, aes(x = life_exp)) +
+  geom_histogram(bins = 25, fill = "steelblue") +
+  labs(title = "Life expectancy", x = "Life expectancy (years)", y = "Count")
+```
+
+```{r}
+#| label: skewed-hists
+gm |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Right-skewed predictors (raw)", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: logged-hists
+gm |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = log10(value))) +
+  geom_histogram(bins = 30, fill = "darkorange") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Same predictors on a log10 scale", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: gdp-scatter
+ggplot(gm, aes(x = gdp, y = life_exp)) +
+  geom_point() +
+  scale_x_log10() +
+  labs(title = "Life expectancy vs GDP per capita (log scale)",
+       x = "GDP per capita (log10 scale)", y = "Life expectancy")
+```
+
+```{r}
+#| label: inflation-check
+summary(gm$inflation)
+gm |> arrange(desc(inflation)) |> select(name, inflation) |> head(5)
+```
+
+## Cleaning, factors, and logs
+
+```{r}
+#| label: clean-data
+gm <- gm |>
+  mutate(world_4region = as.factor(str_to_title(world_4region)),
+         landlocked = as.factor(landlocked),
+         female_hos = as.factor(female_hos),
+         freedom_status = as.factor(freedom_status),
+         sexual_harassment = as.factor(sexual_harassment),
+         income_level = fct_collapse(income_level,
+                                     "Level 4+" = c("Level 4", "Level 5", "Level 6")),
+         log10_gdp = log10(gdp),
+         log10_income = log10(daily_income),
+         log10_pop = log10(population),
+         log10_health = log10(health_spending_per_person),
+         log10_co2 = log10(co2_per_capita),
+         log10_child_mort = log10(child_mortality),
+         log10_maternal_mort = log10(maternal_mortality),
+         log10_murder = log10(murder_rate),
+         log10_traffic = log10(traffic_deaths))
+```
+
+# Regression model
+
+## Picking variables and splitting data
+
+```{r}
+#| label: split-data
+model_named <- gm |>
+  select(-geo, -energy_use_per_person, -natural_disaster_deaths,
+         -happiness, -cell_phones, -hdi, -democracy, -inflation,
+         -gdp, -daily_income, -population, -health_spending_per_person,
+         -co2_per_capita, -child_mortality, -maternal_mortality,
+         -murder_rate, -traffic_deaths) |>
+  drop_na()
+
+model_data <- model_named |> select(-name)
+
+nrow(model_data)
+ncol(model_data) - 1
+
+set.seed(380)
+le_split <- initial_split(model_data, prop = 0.8)
+le_train <- training(le_split)
+le_test <- testing(le_split)
+```
+
+## Linear regression with all variables (baseline)
+
+```{r}
+#| label: lm-fit
+lm_spec <- linear_reg() |>
+  set_engine("lm")
+
+lm_wf <- workflow() |>
+  add_model(lm_spec) |>
+  add_formula(life_exp ~ .)
+
+lm_fit <- fit(lm_wf, data = le_train)
+
+tidy(lm_fit) |>
+  filter(p.value < 0.05)
+```
+
+```{r}
+#| label: lm-eval
+lm_train <- augment(lm_fit, new_data = le_train)
+lm_test <- augment(lm_fit, new_data = le_test)
+
+metrics(lm_train, truth = life_exp, estimate = .pred)
+metrics(lm_test, truth = life_exp, estimate = .pred)
+```
+
+## Lasso regression
+
+### Making model
+
+```{r}
+#| label: lasso-tune
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) |>
+  set_engine("glmnet")
+
+lasso_rec <- recipe(life_exp ~ ., data = le_train) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+lasso_wf <- workflow() |>
+  add_model(lasso_spec) |>
+  add_recipe(lasso_rec)
+
+set.seed(380)
+folds <- vfold_cv(le_train, v = 10)
+
+penalty_grid <- grid_regular(penalty(range = c(-3, 1)), levels = 50)
+
+lasso_tune <- tune_grid(lasso_wf, resamples = folds, grid = penalty_grid)
+
+autoplot(lasso_tune)
+show_best(lasso_tune, metric = "rmse")
+```
+
+```{r}
+#| label: lasso-fit
+best_penalty <- select_best(lasso_tune, metric = "rmse")
+best_penalty
+
+lasso_fit <- finalize_workflow(lasso_wf, best_penalty) |>
+  fit(data = le_train)
+```
+
+### Which variables
+
+```{r}
+#| label: lasso-coefs
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)") |>
+  arrange(desc(abs(estimate)))
+```
+
+```{r}
+#| label: lasso-dropped
+tidy(lasso_fit) |>
+  filter(estimate == 0) |>
+  pull(term)
+```
+
+```{r}
+#| label: lasso-coef-plot
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)", estimate != 0) |>
+  ggplot(aes(x = estimate, y = reorder(term, abs(estimate)))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Lasso coefficients (standardized predictors)",
+       x = "Change in life expectancy (years) per 1 SD", y = "Variable")
+```
+
+### Model evaluation and overfitting check
+
+```{r}
+#| label: lasso-eval
+lasso_train <- augment(lasso_fit, new_data = le_train)
+lasso_test <- augment(lasso_fit, new_data = le_test)
+
+metrics(lasso_train, truth = life_exp, estimate = .pred)
+metrics(lasso_test, truth = life_exp, estimate = .pred)
+```
+
+## Random forest (variable importance)
+
+### Making model
+
+```{r}
+#| label: rf-fit
+rf_spec <- rand_forest(trees = 500) |>
+  set_engine("ranger", importance = "permutation") |>
+  set_mode("regression")
+
+rf_wf <- workflow() |>
+  add_model(rf_spec) |>
+  add_formula(life_exp ~ .)
+
+set.seed(380)
+rf_fit <- fit(rf_wf, data = le_train)
+```
+
+### Which variables
+
+```{r}
+#| label: rf-importance
+rf_importance <- extract_fit_engine(rf_fit)$variable.importance
+
+tibble(variable = names(rf_importance), importance = rf_importance) |>
+  slice_max(importance, n = 15) |>
+  ggplot(aes(x = importance, y = reorder(variable, importance))) +
+  geom_col(fill = "darkorange") +
+  labs(title = "Random forest variable importance",
+       x = "Importance (increase in error when variable is shuffled)",
+       y = "Variable")
+```
+
+### Model evaluation and overfitting check
+
+```{r}
+#| label: rf-eval
+rf_train <- augment(rf_fit, new_data = le_train)
+rf_test <- augment(rf_fit, new_data = le_test)
+
+metrics(rf_train, truth = life_exp, estimate = .pred)
+metrics(rf_test, truth = life_exp, estimate = .pred)
+```
+
+## Comparing models
+
+```{r}
+#| label: model-comparison
+bind_rows(
+  metrics(lm_train, truth = life_exp, estimate = .pred) |> mutate(model = "Linear regression", data = "train"),
+  metrics(lm_test, truth = life_exp, estimate = .pred) |> mutate(model = "Linear regression", data = "test"),
+  metrics(lasso_train, truth = life_exp, estimate = .pred) |> mutate(model = "Lasso", data = "train"),
+  metrics(lasso_test, truth = life_exp, estimate = .pred) |> mutate(model = "Lasso", data = "test"),
+  metrics(rf_train, truth = life_exp, estimate = .pred) |> mutate(model = "Random forest", data = "train"),
+  metrics(rf_test, truth = life_exp, estimate = .pred) |> mutate(model = "Random forest", data = "test")
+) |>
+  select(model, data, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+```{r}
+#| label: pred-vs-actual
+lasso_test |>
+  ggplot(aes(x = life_exp, y = .pred)) +
+  geom_point(color = "steelblue") +
+  geom_abline(linetype = "dashed") +
+  labs(title = "Lasso: predicted vs actual life expectancy (test set)",
+       x = "Actual life expectancy", y = "Predicted life expectancy")
+```
+
+```{r}
+#| label: biggest-misses
+augment(lasso_fit, new_data = model_data) |>
+  mutate(name = model_named$name,
+         residual = life_exp - .pred) |>
+  arrange(desc(abs(residual))) |>
+  select(name, life_exp, .pred, residual) |>
+  head(8)
+```
+
+## Follow-up: without child and maternal mortality
+
+```{r}
+#| label: no-mortality
+lasso_rec2 <- recipe(life_exp ~ ., data = le_train) |>
+  step_rm(log10_child_mort, log10_maternal_mort) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+lasso_wf2 <- workflow() |>
+  add_model(lasso_spec) |>
+  add_recipe(lasso_rec2)
+
+lasso_tune2 <- tune_grid(lasso_wf2, resamples = folds, grid = penalty_grid)
+
+lasso_fit2 <- finalize_workflow(lasso_wf2, select_best(lasso_tune2, metric = "rmse")) |>
+  fit(data = le_train)
+
+tidy(lasso_fit2) |>
+  filter(term != "(Intercept)", estimate != 0) |>
+  arrange(desc(abs(estimate)))
+
+lasso_test2 <- augment(lasso_fit2, new_data = le_test)
+metrics(lasso_test2, truth = life_exp, estimate = .pred)
+```

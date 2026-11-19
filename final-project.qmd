@@ -10,60 +10,332 @@ editor: visual
 Put whatever libraries you use here.
 
 ```{r}
-
+library(tidyverse)
+library(tidymodels)
+library(glmnet)
+library(ranger)
 ```
 
 Load the data here
 
 ```{r}
-
+gapminder_raw <- read_csv("gapminder_final_F26.csv")
+dim(gapminder_raw)
 ```
 
 ## Exploratory data analysis(EDA) part 1
 
-For this section: Check for variables with missing data, units of variables, and for variables you need to log. You are also welcome to check for relationships between variables.
-
 ### Checking for missing data
 
-Check all variables for missing data. Which variables should you think about removing before modeling if missing data will cause problems? Do not remove them now, but do list them.
+```{r}
+#| label: missing-data
+tibble(
+  variable    = names(gapminder_raw),
+  n_missing   = colSums(is.na(gapminder_raw)),
+  pct_missing = round(100 * n_missing / nrow(gapminder_raw), 1)
+) |>
+  arrange(desc(n_missing))
+```
+
+```{r}
+#| label: missing-data-countries
+gapminder_countries <- gapminder_raw |> filter(!is.na(name))
+nrow(gapminder_countries)
+
+tibble(
+  variable    = names(gapminder_countries),
+  n_missing   = colSums(is.na(gapminder_countries)),
+  pct_missing = round(100 * n_missing / nrow(gapminder_countries), 1)
+) |>
+  filter(n_missing > 0) |>
+  ggplot(aes(x = pct_missing, y = reorder(variable, pct_missing))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = 20, linetype = "dashed", color = "red") +
+  labs(title = "Percent missing by variable (countries only)",
+       x = "% missing", y = "Variable")
+```
+
+The first table has 273 rows, but 79 of them are territories and old regions (like the USSR) with nearly every value missing, which inflates the percentages. Counting only the 194 countries with a name, the variables to think about removing are energy use per person (79% missing), natural disaster deaths (48%), happiness (30%) and cell phones (25%). Democracy is missing for 15% of countries, but we hold it out for clustering anyway. Everything else is missing for under 10% of countries.
 
 ### Units of variables
 
-Looking at the variables are there any where the units are not controlled for population? Fix that now. Any other concerns about units of measurement?
+```{r}
+#| label: units-check
+gapminder_raw |>
+  arrange(desc(natural_disaster_deaths)) |>
+  select(name, natural_disaster_deaths, population) |>
+  head(5)
+```
+
+```{r}
+#| label: units-fix
+gapminder <- gapminder_raw |>
+  mutate(disaster_deaths_per_100k = natural_disaster_deaths / population * 100000) |>
+  select(-natural_disaster_deaths)
+
+gapminder |>
+  arrange(desc(disaster_deaths_per_100k)) |>
+  select(name, disaster_deaths_per_100k) |>
+  head(5)
+```
+
+```{r}
+#| label: units-concerns
+gapminder |>
+  arrange(desc(cell_phones)) |>
+  select(name, cell_phones) |>
+  head(3)
+
+gapminder |>
+  arrange(desc(inflation)) |>
+  select(name, inflation) |>
+  head(3)
+```
+
+Natural disaster deaths is a raw count, so big countries like Italy, Spain and Germany look the worst just because they have more people. We changed it to deaths per 100,000 people. After the fix, Greece, Bulgaria and Italy are at the top, mostly from heat waves. Population is also a count, but it measures country size itself, so it stays as is. The other variables are already per person, per 100,000, per 1,000 births or percentages. Other concerns: the indexes are on different scales (HDI is 0 to 1, while education and corruption are 0 to 100), so predictors need to be standardized before lasso, which the recipe does. Fiji has 574 cell phones per 100 people, which looks like a data error. Inflation has negative values and extreme outliers (Zimbabwe at 1,097% and Sudan at 244%), so it can't be logged.
 
 ### Logging variables
 
-Which variables have you logged in the past? Which variables do you think you should log here additionally? This space is for graphing and then logging the variables in the data. Make sure to drop the unlogged values now so you do not accidently include both the logged and the unlogged value in the model.
+```{r}
+#| label: skewed-hists
+gapminder |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths, disaster_deaths_per_100k) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Right-skewed variables (raw)", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: logged-hists
+gapminder |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths, disaster_deaths_per_100k) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = log10(value))) +
+  geom_histogram(bins = 30, fill = "darkorange") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Same variables on a log10 scale", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: log-vars
+gapminder <- gapminder |>
+  mutate(log10_gdp = log10(gdp),
+         log10_income = log10(daily_income),
+         log10_pop = log10(population),
+         log10_health = log10(health_spending_per_person),
+         log10_co2 = log10(co2_per_capita),
+         log10_child_mort = log10(child_mortality),
+         log10_maternal_mort = log10(maternal_mortality),
+         log10_murder = log10(murder_rate),
+         log10_traffic = log10(traffic_deaths),
+         log10_disaster = log10(disaster_deaths_per_100k)) |>
+  select(-gdp, -daily_income, -population, -health_spending_per_person,
+         -co2_per_capita, -child_mortality, -maternal_mortality,
+         -murder_rate, -traffic_deaths, -disaster_deaths_per_100k)
+
+names(gapminder)
+```
+
+In past projects we logged GDP per capita, population, population density and health spending per person. Here we also logged daily income, CO2 per capita, child mortality, maternal mortality, murder rate, traffic deaths and disaster deaths per 100k. All of them are strongly right-skewed with a few very large values, and they look much closer to symmetric on a log10 scale. Life expectancy is only slightly left-skewed, so we didn't log it. Percentages and indexes (internet, sanitation, electricity access, etc.) are bounded, so logging wouldn't help them. The unlogged versions were dropped.
 
 ### More EDA (optional)
 
-This is an optional ungraded area for any extra EDA you would like to do now, like checking variables vs. predictors
+```{r}
+#| label: extra-eda
+gapminder |>
+  select(where(is.numeric)) |>
+  cor(use = "pairwise.complete.obs") |>
+  as.data.frame() |>
+  rownames_to_column("variable") |>
+  select(variable, life_exp) |>
+  arrange(desc(abs(life_exp)))
+```
+
+```{r}
+#| label: extra-eda-plot
+ggplot(gapminder, aes(x = log10_child_mort, y = life_exp, color = world_4region)) +
+  geom_point() +
+  labs(title = "Life expectancy vs child mortality",
+       x = "log10 child mortality", y = "Life expectancy", color = "Region")
+```
 
 ## CV or testing/training for overfitting
 
-Choose between CV or a testing/training split for overfitting. Which one did you pick and why? If doing a training/testing split, do it here.
+```{r}
+#| label: split-data
+gapminder <- gapminder |>
+  filter(!is.na(life_exp)) |>
+  mutate(world_4region = as.factor(str_to_title(world_4region)),
+         landlocked = as.factor(landlocked),
+         female_hos = as.factor(female_hos),
+         freedom_status = as.factor(freedom_status),
+         sexual_harassment = as.factor(sexual_harassment),
+         income_level = fct_collapse(income_level,
+                                     "Level 4+" = c("Level 4", "Level 5", "Level 6")))
+nrow(gapminder)
+
+set.seed(380)
+le_split <- initial_split(gapminder, prop = 0.8)
+le_train <- training(le_split)
+le_test <- testing(le_split)
+
+nrow(le_train)
+nrow(le_test)
+```
+
+We picked an 80/20 training/testing split. The test set is never used while building the model, so it gives an honest check of how well the model predicts new countries. Comparing training and testing error directly shows overfitting. We still use 10-fold CV, but only inside the training set to tune the lasso penalty. Countries with no life expectancy were removed before splitting, since they can't be used to train or test. That leaves 193 countries: 154 for training and 39 for testing.
 
 ## Regression model
 
 ### Which method are you using?
 
-State which method you are using. \### Missing values drop Should you be dropping missing values for your technique? If so are there variables you should drop before dropping rows with missing values? Put the code and explanation here.
+We're using lasso regression, tuned with 10-fold CV. There are 29 predictors, and many of them overlap (GDP, income and health spending, or child mortality and fertility). Plain linear regression with all of them would overfit and give unstable coefficients. Lasso shrinks the coefficients and sets the unhelpful ones to exactly zero, which does the variable selection for us, and the remaining coefficients are still easy to interpret. A regression tree is easier to read but was less accurate in Mini Project 3. A random forest can capture curved relationships but is harder to explain, so we only use it below as a comparison.
+
+#### Drop Missing Values
+
+```{r}
+#| label: missing-drop
+le_train <- le_train |>
+  select(-geo, -name, -energy_use_per_person, -log10_disaster, -happiness,
+         -cell_phones, -hdi, -democracy, -inflation) |>
+  drop_na()
+
+le_test <- le_test |>
+  select(-geo, -name, -energy_use_per_person, -log10_disaster, -happiness,
+         -cell_phones, -hdi, -democracy, -inflation) |>
+  drop_na()
+
+nrow(le_train)
+nrow(le_test)
+ncol(le_train) - 1
+```
+
+glmnet can't handle missing values, so rows with any NA have to go. Before dropping rows, we dropped the variables that would cost the most countries: energy use, disaster deaths, happiness and cell phones, plus ID columns (geo, name). We also dropped HDI, because it's partly calculated from life expectancy and would leak the answer into the model. Democracy is held out for clustering, and inflation can't be logged and has extreme outliers. Even after that, drop_na() takes training from 154 to 101 countries and testing from 39 to 30. The dropped countries are mostly small island nations, Gulf states and conflict countries, so the model may not apply as well to them.
 
 ### Making model
 
-Make your regression model. Tune or feature select as suitable for your model.
+```{r}
+#| label: lasso-tune
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) |>
+  set_engine("glmnet")
+
+lasso_rec <- recipe(life_exp ~ ., data = le_train) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+lasso_wf <- workflow() |>
+  add_model(lasso_spec) |>
+  add_recipe(lasso_rec)
+
+set.seed(380)
+folds <- vfold_cv(le_train, v = 10)
+
+penalty_grid <- grid_regular(penalty(range = c(-3, 1)), levels = 50)
+
+lasso_tune <- tune_grid(lasso_wf, resamples = folds, grid = penalty_grid)
+
+autoplot(lasso_tune)
+show_best(lasso_tune, metric = "rmse")
+```
+
+```{r}
+#| label: lasso-fit
+best_penalty <- select_best(lasso_tune, metric = "rmse")
+best_penalty
+
+lasso_fit <- finalize_workflow(lasso_wf, best_penalty) |>
+  fit(data = le_train)
+```
 
 ### Which variables
 
-Which variables are in your final model/are the most important in your model? Any surprises? Any concerns?
+```{r}
+#| label: lasso-coefs
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)") |>
+  arrange(desc(abs(estimate)))
+```
+
+```{r}
+#| label: lasso-coef-plot
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)", estimate != 0) |>
+  ggplot(aes(x = estimate, y = reorder(term, abs(estimate)))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Lasso coefficients (standardized predictors)",
+       x = "Change in life expectancy (years) per 1 SD", y = "Variable")
+```
+
+Lasso kept 14 of 34 terms. Because predictors are standardized, each coefficient is the change in life expectancy for one standard deviation. The most important are child mortality (−2.2 years), traffic deaths (−1.2), electricity access (+1.0), basic sanitation (+1.0), health spending (+0.9), maternal mortality (−0.8) and suicide rate (−0.8), followed by the Americas region, freedom status (not free), murder rate, urban population and population. Surprises: GDP and daily income were dropped completely, probably because health spending and child mortality already carry the same wealth information. Traffic deaths was the second-strongest predictor. Sexual harassment = Yes has a small positive coefficient, which doesn't make sense directly and is probably standing in for something else, like how many countries were surveyed. Concerns: child and maternal mortality are partly built into how life expectancy is measured, so they make the model look better for a circular reason. Lasso also picks somewhat arbitrarily among correlated variables. These are associations, not causes.
 
 ### Check for overfitting
 
-Check for overfitting.
+```{r}
+#| label: overfitting
+lasso_train <- augment(lasso_fit, new_data = le_train)
+lasso_test <- augment(lasso_fit, new_data = le_test)
+
+bind_rows(
+  metrics(lasso_train, truth = life_exp, estimate = .pred) |> mutate(data = "train"),
+  show_best(lasso_tune, metric = "rmse", n = 1) |>
+    select(.metric, .estimate = mean) |> mutate(data = "10-fold CV"),
+  metrics(lasso_test, truth = life_exp, estimate = .pred) |> mutate(data = "test")
+) |>
+  select(data, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+Training RMSE is 2.07 years, 10-fold CV RMSE is 2.42 and testing RMSE is 2.37. The test error is only a little higher than the training error and matches the CV estimate, so the model is not seriously overfitting. That's what the lasso penalty is for.
 
 ### Evaluate model quality
 
-Evaluate model quality
+```{r}
+#| label: model-quality
+metrics(lasso_test, truth = life_exp, estimate = .pred)
+
+lasso_test |>
+  ggplot(aes(x = life_exp, y = .pred)) +
+  geom_point(color = "steelblue") +
+  geom_abline(linetype = "dashed") +
+  labs(title = "Predicted vs actual life expectancy (test set)",
+       x = "Actual life expectancy", y = "Predicted life expectancy")
+
+lasso_test |>
+  ggplot(aes(x = .pred, y = life_exp - .pred)) +
+  geom_point(color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title = "Residuals vs predicted (test set)",
+       x = "Predicted life expectancy", y = "Residual (years)")
+```
+
+```{r}
+#| label: rf-compare
+rf_spec <- rand_forest(trees = 500) |>
+  set_engine("ranger") |>
+  set_mode("regression")
+
+set.seed(380)
+rf_fit <- workflow() |>
+  add_model(rf_spec) |>
+  add_formula(life_exp ~ .) |>
+  fit(data = le_train)
+
+bind_rows(
+  metrics(lasso_test, truth = life_exp, estimate = .pred) |> mutate(model = "Lasso"),
+  metrics(augment(rf_fit, new_data = le_test), truth = life_exp, estimate = .pred) |>
+    mutate(model = "Random forest")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+On the 30 test countries, the model is off by about 2.4 years on average (RMSE 2.37, MAE 1.96), and R^2^ is 0.88, so it explains most of the variation in life expectancy. The predicted vs actual points sit close to the line. The residuals have no clear pattern and range from about -5.5 to +4.6 years. As a check, a random forest on the same split did a bit worse (test RMSE 2.56, R^2^ 0.85), so the relationships look mostly linear once the skewed variables are logged, and lasso is the better choice.
 
 ## Classification model
 

@@ -1,0 +1,891 @@
+---
+title: "STAT 380 Final Project"
+author: "Sharvari, Shradda, Mayank"
+format: html
+editor: visual
+---
+
+## Libraries and data load
+
+Put whatever libraries you use here.
+
+```{r}
+library(tidyverse)
+library(tidymodels)
+library(glmnet)
+library(ranger)
+library(cluster)
+```
+
+Load the data here
+
+```{r}
+gapminder_raw <- read_csv("gapminder_final_F26.csv")
+dim(gapminder_raw)
+```
+
+## Exploratory data analysis(EDA) part 1
+
+### Checking for missing data
+
+```{r}
+#| label: missing-data
+tibble(
+  variable    = names(gapminder_raw),
+  n_missing   = colSums(is.na(gapminder_raw)),
+  pct_missing = round(100 * n_missing / nrow(gapminder_raw), 1)
+) |>
+  arrange(desc(n_missing))
+```
+
+```{r}
+#| label: missing-data-countries
+gapminder_countries <- gapminder_raw |> filter(!is.na(name))
+nrow(gapminder_countries)
+
+tibble(
+  variable    = names(gapminder_countries),
+  n_missing   = colSums(is.na(gapminder_countries)),
+  pct_missing = round(100 * n_missing / nrow(gapminder_countries), 1)
+) |>
+  filter(n_missing > 0) |>
+  ggplot(aes(x = pct_missing, y = reorder(variable, pct_missing))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = 20, linetype = "dashed", color = "red") +
+  labs(title = "Percent missing by variable (countries only)",
+       x = "% missing", y = "Variable")
+```
+
+The first table has 273 rows, but 79 of them are territories and old regions (like the USSR) with nearly every value missing, which inflates the percentages. Counting only the 194 countries with a name, the variables to think about removing are energy use per person (79% missing), natural disaster deaths (48%), happiness (30%) and cell phones (25%). Democracy is missing for 15% of countries, but we hold it out for clustering anyway. Everything else is missing for under 10% of countries.
+
+### Units of variables
+
+```{r}
+#| label: units-check
+gapminder_raw |>
+  arrange(desc(natural_disaster_deaths)) |>
+  select(name, natural_disaster_deaths, population) |>
+  head(5)
+```
+
+```{r}
+#| label: units-fix
+gapminder <- gapminder_raw |>
+  mutate(disaster_deaths_per_100k = natural_disaster_deaths / population * 100000) |>
+  select(-natural_disaster_deaths)
+
+gapminder |>
+  arrange(desc(disaster_deaths_per_100k)) |>
+  select(name, disaster_deaths_per_100k) |>
+  head(5)
+```
+
+```{r}
+#| label: units-concerns
+gapminder |>
+  arrange(desc(cell_phones)) |>
+  select(name, cell_phones) |>
+  head(3)
+
+gapminder |>
+  arrange(desc(inflation)) |>
+  select(name, inflation) |>
+  head(3)
+```
+
+Natural disaster deaths is a raw count, so big countries like Italy, Spain and Germany look the worst just because they have more people. We changed it to deaths per 100,000 people. After the fix, Greece, Bulgaria and Italy are at the top, mostly from heat waves. Population is also a count, but it measures country size itself, so it stays as is. The other variables are already per person, per 100,000, per 1,000 births or percentages. Other concerns: the indexes are on different scales (HDI is 0 to 1, while education and corruption are 0 to 100), so predictors need to be standardized before lasso, which the recipe does. Fiji has 574 cell phones per 100 people, which looks like a data error. Inflation has negative values and extreme outliers (Zimbabwe at 1,097% and Sudan at 244%), so it can't be logged.
+
+### Logging variables
+
+```{r}
+#| label: skewed-hists
+gapminder |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths, disaster_deaths_per_100k) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = value)) +
+  geom_histogram(bins = 30, fill = "steelblue") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Right-skewed variables (raw)", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: logged-hists
+gapminder |>
+  select(gdp, daily_income, population, health_spending_per_person,
+         co2_per_capita, child_mortality, maternal_mortality,
+         murder_rate, traffic_deaths, disaster_deaths_per_100k) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "value") |>
+  ggplot(aes(x = log10(value))) +
+  geom_histogram(bins = 30, fill = "darkorange") +
+  facet_wrap(~ variable, scales = "free") +
+  labs(title = "Same variables on a log10 scale", x = NULL, y = "Count")
+```
+
+```{r}
+#| label: log-vars
+gapminder <- gapminder |>
+  mutate(log10_gdp = log10(gdp),
+         log10_income = log10(daily_income),
+         log10_pop = log10(population),
+         log10_health = log10(health_spending_per_person),
+         log10_co2 = log10(co2_per_capita),
+         log10_child_mort = log10(child_mortality),
+         log10_maternal_mort = log10(maternal_mortality),
+         log10_murder = log10(murder_rate),
+         log10_traffic = log10(traffic_deaths),
+         log10_disaster = log10(disaster_deaths_per_100k)) |>
+  select(-gdp, -daily_income, -population, -health_spending_per_person,
+         -co2_per_capita, -child_mortality, -maternal_mortality,
+         -murder_rate, -traffic_deaths, -disaster_deaths_per_100k)
+
+names(gapminder)
+```
+
+In past projects we logged GDP per capita, population, population density and health spending per person. Here we also logged daily income, CO2 per capita, child mortality, maternal mortality, murder rate, traffic deaths and disaster deaths per 100k. All of them are strongly right-skewed with a few very large values, and they look much closer to symmetric on a log10 scale. Life expectancy is only slightly left-skewed, so we didn't log it. Percentages and indexes (internet, sanitation, electricity access, etc.) are bounded, so logging wouldn't help them. The unlogged versions were dropped.
+
+### More EDA (optional)
+
+```{r}
+#| label: extra-eda
+gapminder |>
+  select(where(is.numeric)) |>
+  cor(use = "pairwise.complete.obs") |>
+  as.data.frame() |>
+  rownames_to_column("variable") |>
+  select(variable, life_exp) |>
+  arrange(desc(abs(life_exp)))
+```
+
+```{r}
+#| label: extra-eda-plot
+ggplot(gapminder, aes(x = log10_child_mort, y = life_exp, color = world_4region)) +
+  geom_point() +
+  labs(title = "Life expectancy vs child mortality",
+       x = "log10 child mortality", y = "Life expectancy", color = "Region")
+```
+
+## CV or testing/training for overfitting
+
+```{r}
+#| label: split-data
+gapminder <- gapminder |>
+  filter(!is.na(life_exp)) |>
+  mutate(world_4region = as.factor(str_to_title(world_4region)),
+         landlocked = as.factor(landlocked),
+         female_hos = as.factor(female_hos),
+         freedom_status = as.factor(freedom_status),
+         sexual_harassment = as.factor(sexual_harassment),
+         income_level = fct_collapse(income_level,
+                                     "Level 4+" = c("Level 4", "Level 5", "Level 6")))
+nrow(gapminder)
+
+set.seed(380)
+le_split <- initial_split(gapminder, prop = 0.8)
+le_train <- training(le_split)
+le_test <- testing(le_split)
+
+nrow(le_train)
+nrow(le_test)
+```
+
+We picked an 80/20 training/testing split. The test set is never used while building the model, so it gives an honest check of how well the model predicts new countries. Comparing training and testing error directly shows overfitting. We still use 10-fold CV, but only inside the training set to tune the lasso penalty. Countries with no life expectancy were removed before splitting, since they can't be used to train or test. That leaves 193 countries: 154 for training and 39 for testing.
+
+## Regression model
+
+### Which method are you using?
+
+We're using lasso regression, tuned with 10-fold CV. There are 29 predictors, and many of them overlap (GDP, income and health spending, or child mortality and fertility). Plain linear regression with all of them would overfit and give unstable coefficients. Lasso shrinks the coefficients and sets the unhelpful ones to exactly zero, which does the variable selection for us, and the remaining coefficients are still easy to interpret. A regression tree is easier to read but was less accurate in Mini Project 3. A random forest can capture curved relationships but is harder to explain, so we only use it below as a comparison.
+
+#### Drop Missing Values
+
+```{r}
+#| label: missing-drop
+le_train <- le_train |>
+  select(-geo, -name, -energy_use_per_person, -log10_disaster, -happiness,
+         -cell_phones, -hdi, -democracy, -inflation) |>
+  drop_na()
+
+le_test <- le_test |>
+  select(-geo, -name, -energy_use_per_person, -log10_disaster, -happiness,
+         -cell_phones, -hdi, -democracy, -inflation) |>
+  drop_na()
+
+nrow(le_train)
+nrow(le_test)
+ncol(le_train) - 1
+```
+
+glmnet can't handle missing values, so rows with any NA have to go. Before dropping rows, we dropped the variables that would cost the most countries: energy use, disaster deaths, happiness and cell phones, plus ID columns (geo, name). We also dropped HDI, because it's partly calculated from life expectancy and would leak the answer into the model. Democracy is held out for clustering, and inflation can't be logged and has extreme outliers. Even after that, drop_na() takes training from 154 to 101 countries and testing from 39 to 30. The dropped countries are mostly small island nations, Gulf states and conflict countries, so the model may not apply as well to them.
+
+### Making model
+
+```{r}
+#| label: lasso-tune
+lasso_spec <- linear_reg(penalty = tune(), mixture = 1) |>
+  set_engine("glmnet")
+
+lasso_rec <- recipe(life_exp ~ ., data = le_train) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+lasso_wf <- workflow() |>
+  add_model(lasso_spec) |>
+  add_recipe(lasso_rec)
+
+set.seed(380)
+folds <- vfold_cv(le_train, v = 10)
+
+penalty_grid <- grid_regular(penalty(range = c(-3, 1)), levels = 50)
+
+lasso_tune <- tune_grid(lasso_wf, resamples = folds, grid = penalty_grid)
+
+autoplot(lasso_tune)
+show_best(lasso_tune, metric = "rmse")
+```
+
+```{r}
+#| label: lasso-fit
+best_penalty <- select_best(lasso_tune, metric = "rmse")
+best_penalty
+
+lasso_fit <- finalize_workflow(lasso_wf, best_penalty) |>
+  fit(data = le_train)
+```
+
+### Which variables
+
+```{r}
+#| label: lasso-coefs
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)") |>
+  arrange(desc(abs(estimate)))
+```
+
+```{r}
+#| label: lasso-coef-plot
+tidy(lasso_fit) |>
+  filter(term != "(Intercept)", estimate != 0) |>
+  ggplot(aes(x = estimate, y = reorder(term, abs(estimate)))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Lasso coefficients (standardized predictors)",
+       x = "Change in life expectancy (years) per 1 SD", y = "Variable")
+```
+
+Lasso kept 14 of 34 terms. Because predictors are standardized, each coefficient is the change in life expectancy for one standard deviation. The most important are child mortality (−2.2 years), traffic deaths (−1.2), electricity access (+1.0), basic sanitation (+1.0), health spending (+0.9), maternal mortality (−0.8) and suicide rate (−0.8), followed by the Americas region, freedom status (not free), murder rate, urban population and population. Surprises: GDP and daily income were dropped completely, probably because health spending and child mortality already carry the same wealth information. Traffic deaths was the second-strongest predictor. Sexual harassment = Yes has a small positive coefficient, which doesn't make sense directly and is probably standing in for something else, like how many countries were surveyed. Concerns: child and maternal mortality are partly built into how life expectancy is measured, so they make the model look better for a circular reason. Lasso also picks somewhat arbitrarily among correlated variables. These are associations, not causes.
+
+### Check for overfitting
+
+```{r}
+#| label: overfitting
+lasso_train <- augment(lasso_fit, new_data = le_train)
+lasso_test <- augment(lasso_fit, new_data = le_test)
+
+bind_rows(
+  metrics(lasso_train, truth = life_exp, estimate = .pred) |> mutate(data = "train"),
+  show_best(lasso_tune, metric = "rmse", n = 1) |>
+    select(.metric, .estimate = mean) |> mutate(data = "10-fold CV"),
+  metrics(lasso_test, truth = life_exp, estimate = .pred) |> mutate(data = "test")
+) |>
+  select(data, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+Training RMSE is 2.07 years, 10-fold CV RMSE is 2.42 and testing RMSE is 2.37. The test error is only a little higher than the training error and matches the CV estimate, so the model is not seriously overfitting. That's what the lasso penalty is for.
+
+### Evaluate model quality
+
+```{r}
+#| label: model-quality
+metrics(lasso_test, truth = life_exp, estimate = .pred)
+
+lasso_test |>
+  ggplot(aes(x = life_exp, y = .pred)) +
+  geom_point(color = "steelblue") +
+  geom_abline(linetype = "dashed") +
+  labs(title = "Predicted vs actual life expectancy (test set)",
+       x = "Actual life expectancy", y = "Predicted life expectancy")
+
+lasso_test |>
+  ggplot(aes(x = .pred, y = life_exp - .pred)) +
+  geom_point(color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(title = "Residuals vs predicted (test set)",
+       x = "Predicted life expectancy", y = "Residual (years)")
+```
+
+```{r}
+#| label: rf-compare
+rf_spec <- rand_forest(trees = 500) |>
+  set_engine("ranger") |>
+  set_mode("regression")
+
+set.seed(380)
+rf_fit <- workflow() |>
+  add_model(rf_spec) |>
+  add_formula(life_exp ~ .) |>
+  fit(data = le_train)
+
+bind_rows(
+  metrics(lasso_test, truth = life_exp, estimate = .pred) |> mutate(model = "Lasso"),
+  metrics(augment(rf_fit, new_data = le_test), truth = life_exp, estimate = .pred) |>
+    mutate(model = "Random forest")
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+On the 30 test countries, the model is off by about 2.4 years on average (RMSE 2.37, MAE 1.96), and R^2^ is 0.88, so it explains most of the variation in life expectancy. The predicted vs actual points sit close to the line. The residuals have no clear pattern and range from about -5.5 to +4.6 years. As a check, a random forest on the same split did a bit worse (test RMSE 2.56, R^2^ 0.85), so the relationships look mostly linear once the skewed variables are logged, and lasso is the better choice.
+
+## Classification model
+
+### Which method are you using?
+
+We're using a random forest classifier (ranger, 500 trees) to predict freedom status (F = Free, PF = Partly Free, NF = Not Free). We tuned `mtry` and `min_n` with 5-fold CV. We picked a random forest for four reasons:
+
+- It can model curved relationships and interactions between predictors (for example, whether wealth only matters in some regions). We expect those for a political outcome.
+- It uses the categorical predictors (region, income level, landlocked, etc.) directly, without dummy variables, and it doesn't need scaling.
+- It gives permutation importance, which is how we decide which variables are useful.
+- Methods have to differ between the two models. Our regression model is lasso, so a multinomial lasso isn't allowed here. kNN was weaker than tree-based models in Mini Project 2 and tends to struggle with this many predictors.
+
+### Missing values drop
+
+```{r}
+#| label: class-data
+fs_data <- gapminder |>
+  filter(!is.na(freedom_status)) |>
+  select(-geo, -name, -energy_use_per_person, -log10_disaster, -happiness,
+         -cell_phones, -democracy, -inflation) |>
+  drop_na() |>
+  mutate(freedom_status = fct_relevel(freedom_status, "F", "PF", "NF"))
+
+nrow(fs_data)
+ncol(fs_data) - 1
+count(fs_data, freedom_status)
+```
+
+Yes. ranger can't handle missing values, so rows with any NA have to go. We start from the same `gapminder` object as the regression (193 countries, already logged) and remove Palestine, the only country with no freedom status. Before dropping rows, we drop the same high-missing variables as the regression (energy use, disaster deaths, happiness, cell phones) and the ID columns. We also drop inflation, for the same reason as the regression.
+
+Democracy is dropped too. It is an EIU-based yes/no version of almost the same concept as freedom status, so keeping it would leak the answer into the model. Unlike the regression, we keep HDI and life expectancy, because neither is calculated from freedom status. That leaves 131 countries (F 51, PF 44, NF 36) and 30 predictors.
+
+```{r}
+#| label: class-split
+set.seed(380)
+fs_split <- initial_split(fs_data, prop = 0.8, strata = freedom_status)
+fs_train <- training(fs_split)
+fs_test <- testing(fs_split)
+
+count(fs_train, freedom_status)
+count(fs_test, freedom_status)
+```
+
+The regression split can't be reused, because its rows were filtered on life expectancy's missing values, not freedom status. So we made a new 80/20 split with the same seed. We stratified it by freedom status so all three classes appear in about the same proportions in the training and testing sets.
+
+### Making model
+
+```{r}
+#| label: class-rf-tune
+rf_class_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+  set_engine("ranger", importance = "permutation") |>
+  set_mode("classification")
+
+rf_class_rec <- recipe(freedom_status ~ ., data = fs_train)
+
+rf_class_wf <- workflow() |>
+  add_model(rf_class_spec) |>
+  add_recipe(rf_class_rec)
+
+set.seed(380)
+fs_folds <- vfold_cv(fs_train, v = 5, strata = freedom_status)
+
+rf_grid <- grid_regular(mtry(range = c(2, 20)),
+                        min_n(range = c(2, 20)),
+                        levels = 5)
+
+class_metrics <- metric_set(accuracy, roc_auc, mn_log_loss)
+
+set.seed(380)
+rf_class_tune <- tune_grid(rf_class_wf,
+                           resamples = fs_folds,
+                           grid = rf_grid,
+                           metrics = class_metrics)
+
+autoplot(rf_class_tune) +
+  labs(title = "Random forest tuning results (5-fold CV)")
+show_best(rf_class_tune, metric = "roc_auc")
+```
+
+```{r}
+#| label: class-rf-fit
+best_rf <- select_best(rf_class_tune, metric = "roc_auc")
+best_rf
+
+set.seed(380)
+rf_class_fit <- finalize_workflow(rf_class_wf, best_rf) |>
+  fit(data = fs_train)
+```
+
+We used 5-fold CV instead of 10-fold because the training set is small. With 10 folds, each fold would have only about 3 Not Free countries. We chose the tuning values with the highest CV ROC AUC, which measures how well the predicted probabilities rank all three classes. The best model uses `mtry = 20` (20 of the 30 predictors tried at each split) and `min_n = 6`, with a CV ROC AUC of 0.847. The top five settings are all between 0.841 and 0.847, so the exact tuning values matter very little. The preference for a large `mtry` suggests a few strong predictors do most of the work, since with more candidates per split the forest can usually find them.
+
+### Which variables
+
+```{r}
+#| label: class-rf-importance
+rf_imp <- extract_fit_engine(rf_class_fit)$variable.importance |>
+  enframe(name = "variable", value = "importance") |>
+  arrange(desc(importance))
+rf_imp
+
+rf_imp |>
+  slice_max(importance, n = 15) |>
+  ggplot(aes(x = importance, y = reorder(variable, importance))) +
+  geom_col(fill = "darkorange") +
+  labs(title = "Random forest permutation importance (top 15)",
+       x = "Drop in accuracy when the variable is shuffled",
+       y = "Variable")
+```
+
+A random forest uses every predictor, so we judge usefulness by permutation importance. It measures how much accuracy drops when a variable's values are shuffled.
+
+The corruption index is by far the most important variable (0.104). Note that on this scale a higher score means the public sector is seen as *less* corrupt. Next is health spending per person (log10, 0.063), followed by CO2 per capita (0.024), daily income (0.024) and alcohol per person (0.016). Every other variable is below 0.006. The 15 variables not shown in the plot are all below about 0.003, so they add almost nothing. That includes the categorical ones: region, income level, landlocked, female head of state and sexual harassment law.
+
+**Surprises:** alcohol per person ranks fifth. It is probably standing in for region and religion: several Not Free countries in the Middle East and North Africa have very low recorded alcohol use (for example Libya, Egypt and Iran). Region itself, life expectancy and HDI barely matter once the wealth and corruption measures are in.
+
+**Concerns:** the corruption index is built from expert and business perceptions of government, which overlap with how freedom status is rated. Its strength may be partly circular, much like child mortality in the regression. Also, GDP, income and health spending are strongly correlated, so permutation importance splits the credit among them. Each one on its own looks less important than wealth as a whole really is.
+
+### Check for overfitting
+
+```{r}
+#| label: class-overfitting
+fs_train_pred <- augment(rf_class_fit, new_data = fs_train)
+fs_test_pred <- augment(rf_class_fit, new_data = fs_test)
+
+oob_acc <- 1 - extract_fit_engine(rf_class_fit)$prediction.error
+
+bind_rows(
+  class_metrics(fs_train_pred, truth = freedom_status, estimate = .pred_class,
+                .pred_F, .pred_PF, .pred_NF) |> mutate(data = "train"),
+  tibble(.metric = "accuracy", .estimate = oob_acc, data = "out-of-bag (train)"),
+  collect_metrics(rf_class_tune) |>
+    filter(.config == best_rf$.config) |>
+    select(.metric, .estimate = mean) |> mutate(data = "5-fold CV"),
+  class_metrics(fs_test_pred, truth = freedom_status, estimate = .pred_class,
+                .pred_F, .pred_PF, .pred_NF) |> mutate(data = "test")
+) |>
+  select(data, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+```
+
+Training accuracy for a random forest is almost always close to 100%, because each tree has already seen those countries. The fair comparison is the out-of-bag and CV accuracy against the test accuracy. If those are similar, the model isn't seriously overfitting.
+
+Training accuracy and AUC are both 1, as expected. Out-of-bag accuracy is 0.744, 5-fold CV accuracy is 0.671, and test accuracy is 0.786, with a test ROC AUC of 0.900 (CV: 0.847). The test set does slightly *better* than CV, not worse, so there's no sign of overfitting to the training countries. The gap is mostly noise: the test set has only 28 countries, so one country changes test accuracy by about 3.6 percentage points. A fair summary is that the model gets roughly 67–79% of new countries right.
+
+### Evaluate model quality
+
+```{r}
+#| label: class-quality
+# Baseline: always guess the most common class in training
+fs_train |>
+  count(freedom_status) |>
+  mutate(prop = n / sum(n))
+
+conf_mat(fs_test_pred, truth = freedom_status, estimate = .pred_class) |>
+  autoplot(type = "heatmap") +
+  labs(title = "Confusion matrix (test set)")
+
+# Accuracy within each true class (recall)
+fs_test_pred |>
+  group_by(freedom_status) |>
+  summarise(n = n(), recall = mean(.pred_class == freedom_status))
+
+fs_test_pred |>
+  roc_curve(truth = freedom_status, .pred_F, .pred_PF, .pred_NF) |>
+  autoplot() +
+  labs(title = "One-vs-rest ROC curves (test set)")
+```
+
+Always guessing the most common class (Free) would be right 38.8% of the time. The random forest gets 22 of 28 test countries right (78.6%), about twice the baseline, and its test ROC AUC of 0.900 means it ranks the classes well.
+
+Free and Partly Free countries are predicted well (recall 0.909 and 0.889). The hardest class is **Not Free**, with only 4 of 8 correct (recall 0.5). We expected Partly Free to be the hardest, since it sits between the other two. Two Not Free countries were predicted Free and two were predicted Partly Free. No Free country was predicted Not Free. The ROC curves agree: the Free curve hugs the top-left corner most closely.
+
+This raises a question for the team: what do the Not Free countries that look "Free" to the model have in common? A likely answer is that some Not Free countries are wealthy, with high health spending and relatively clean government (high corruption index), so the model's main signals point the wrong way for them.
+
+## Variable selection comparison
+
+The two models pick out quite different variables, which makes sense because they predict different things.
+
+**Similarities:** health spending per person is near the top of both (lasso coefficient +0.9 years per SD; second in random forest importance). Suicide rate and child mortality show up in both, though they matter much less for freedom status (7th and 9th, with small importance).
+
+**Differences:** the life expectancy model is driven by health and infrastructure measures: child and maternal mortality, traffic deaths, sanitation and electricity access. The freedom status model is driven by the corruption index, which isn't among the main lasso terms, plus wealth measures (CO2 and daily income). Daily income is a clear contrast: lasso dropped it completely, while the random forest ranks it fourth. That's partly a method difference. Lasso keeps one variable from a correlated group and zeroes the rest, while a random forest spreads importance across all of them.
+
+**Expected:** a governance measure (corruption) being the strongest predictor of a political outcome, and health measures being strongest for life expectancy. **Surprises:** alcohol per person and CO2 per capita rank above child mortality and HDI for freedom status. In both models, region contributed less than we expected.
+
+## Clustering and PCA
+
+### Which clustering method are you using? Which variable will you compare?
+
+We're using k-means clustering on the standardized numeric variables, with `nstart = 25` so each k is fit from 25 random starts and the best one is kept.
+
+The hold-out categorical variable is **freedom status**, the same response as our classification model. It is left out of the clustering and only used afterward to see whether the clusters line up with it. Democracy is also left out, because it measures almost the same thing as freedom status.
+
+### Missing values drop
+
+```{r}
+#| label: clust-data
+clust_data <- gapminder |>
+  filter(!is.na(freedom_status)) |>
+  select(name, freedom_status, where(is.numeric)) |>
+  select(-energy_use_per_person, -happiness, -cell_phones,
+         -log10_disaster, -inflation) |>
+  drop_na()
+
+clust_x <- clust_data |>
+  select(-name, -freedom_status) |>
+  scale()
+
+nrow(clust_data)
+colnames(clust_x)
+```
+
+Yes. k-means computes distances, which aren't defined when a value is missing. As before, we drop the four high-missing variables first, then drop rows with any NA. Inflation is also left out: its extreme outliers (Zimbabwe at 1,097%) would pull a cluster center toward a single country. That leaves 131 countries and 25 numeric variables. All variables are standardized so that large-scale variables like the 0–100 indexes don't dominate the distances.
+
+### Will you use categorical variables in your clusters?
+
+No. k-means uses Euclidean distance and cluster means, which only make sense for numeric variables. Turning region or landlocked into 0/1 dummies would give them arbitrary weight in the distances. This follows James, Witten, Hastie and Tibshirani, *An Introduction to Statistical Learning* (2nd ed., Section 12.4.1, K-Means Clustering), which defines k-means using squared Euclidean distance between observations, and the R documentation for `kmeans()` (`?kmeans`), which requires a numeric data matrix. An alternative would be Gower distance (`cluster::daisy()`, see `?daisy`) with PAM, but the numeric variables already carry most of the information.
+
+### Making clusters
+
+```{r}
+#| label: clust-choose-k
+set.seed(380)
+k_check <- tibble(k = 1:10) |>
+  mutate(
+    km  = map(k, ~ kmeans(clust_x, centers = .x, nstart = 25)),
+    wss = map_dbl(km, ~ .x$tot.withinss),
+    sil = map2_dbl(km, k, ~ if (.y == 1) NA_real_ else
+      mean(silhouette(.x$cluster, dist(clust_x))[, "sil_width"]))
+  )
+
+k_check |> select(k, wss, sil)
+
+ggplot(k_check, aes(x = k, y = wss)) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = 1:10) +
+  labs(title = "Elbow plot", x = "Number of clusters (k)",
+       y = "Total within-cluster sum of squares")
+
+ggplot(filter(k_check, k > 1), aes(x = k, y = sil)) +
+  geom_line() + geom_point() +
+  scale_x_continuous(breaks = 2:10) +
+  labs(title = "Average silhouette width by k", x = "Number of clusters (k)",
+       y = "Average silhouette width")
+```
+
+```{r}
+#| label: clust-final
+final_k <- k_check$k[which.max(k_check$sil)]  # change by hand if the elbow clearly disagrees
+final_k
+
+set.seed(380)
+km_final <- kmeans(clust_x, centers = final_k, nstart = 25)
+clust_data <- clust_data |> mutate(cluster = factor(km_final$cluster))
+
+# What each cluster looks like (original units)
+clust_data |>
+  group_by(cluster) |>
+  summarise(n = n(),
+            across(c(life_exp, log10_gdp, internet, corruption_index,
+                     child_per_woman, median_age), mean))
+```
+
+The elbow plot drops sharply from k = 1 to 2 (WSS 3,250 to 1,721) and again to k = 3 (1,224), then flattens, so the elbow is around k = 2–3. The average silhouette width is highest at k = 2 (0.395) and falls to 0.322 at k = 3 and 0.244 at k = 4. We chose **k = 2** because it has the best silhouette and is still at the elbow.
+
+The two clusters differ mainly in development level:
+
+- **Cluster 1, "lower-income, high-fertility" (44 countries):** mean life expectancy 65.6 years, mean log10 GDP 3.57 (about \$3,700 per person), 37% internet use, corruption index 30.8, 3.8 children per woman.
+- **Cluster 2, "higher-income, low-fertility" (87 countries):** mean life expectancy 77.6 years, mean log10 GDP 4.45 (about \$28,000 per person), 86% internet use, corruption index 49.9, 1.8 children per woman.
+
+### Cluster quality
+
+```{r}
+#| label: clust-quality
+sil_final <- silhouette(km_final$cluster, dist(clust_x))
+
+tibble(avg_silhouette = mean(sil_final[, "sil_width"]),
+       between_over_total = km_final$betweenss / km_final$totss)
+km_final$size
+
+sil_df <- tibble(cluster = factor(sil_final[, "cluster"]),
+                 width = sil_final[, "sil_width"]) |>
+  arrange(cluster, desc(width)) |>
+  mutate(id = row_number())
+
+ggplot(sil_df, aes(x = id, y = width, fill = cluster)) +
+  geom_col() +
+  geom_hline(yintercept = mean(sil_df$width), linetype = "dashed") +
+  labs(title = "Silhouette widths for the final clusters",
+       x = "Country (sorted within cluster)", y = "Silhouette width",
+       fill = "Cluster")
+```
+
+The average silhouette width is 0.395. Values between about 0.25 and 0.5 mean the structure is real but the clusters overlap, so these clusters are reasonable but not sharply separated. Cluster membership explains 47% of the total variation (between SS / total SS = 0.470). In the silhouette plot, no country has a clearly negative width, so none is badly misassigned. A handful in each cluster have widths near 0, which means they sit on the boundary between the two groups. Cluster 2 is the tighter cluster, with more countries above 0.5.
+
+### Check against hold out categorical variable
+
+```{r}
+#| label: clust-vs-freedom
+clust_data |>
+  count(cluster, freedom_status) |>
+  pivot_wider(names_from = freedom_status, values_from = n, values_fill = 0)
+
+ggplot(clust_data, aes(x = cluster, fill = freedom_status)) +
+  geom_bar(position = "fill") +
+  labs(title = "Freedom status within each k-means cluster",
+       x = "Cluster", y = "Proportion of countries", fill = "Freedom status")
+```
+
+The clusters only partly match freedom status. Cluster 1 is 50% Partly Free, 39% Not Free and 11% Free (22, 17 and 5 countries). Cluster 2 is 53% Free, 25% Partly Free and 22% Not Free (46, 22 and 19).
+
+Almost all Free countries (46 of 51, 90%) are in the higher-income cluster, so being Free is strongly tied to development. The reverse doesn't hold: Not Free countries are split almost evenly between the clusters (17 and 19). The clusters capture development level, not freedom. Development seems close to necessary for being Free, but it doesn't guarantee it.
+
+### PCA
+
+```{r}
+#| label: pca-fit
+clust_pca <- prcomp(clust_x)  # clust_x is already standardized
+
+pca_var <- tibble(PC = 1:ncol(clust_x), eigenvalue = clust_pca$sdev^2) |>
+  mutate(prop = eigenvalue / sum(eigenvalue),
+         cum_prop = cumsum(prop))
+head(pca_var, 8)
+
+ggplot(head(pca_var, 10), aes(x = PC)) +
+  geom_col(aes(y = prop), fill = "steelblue") +
+  geom_line(aes(y = cum_prop)) + geom_point(aes(y = cum_prop)) +
+  scale_x_continuous(breaks = 1:10) +
+  labs(title = "Scree plot: variance explained by each component",
+       x = "Principal component", y = "Proportion of variance (bars) / cumulative (line)")
+```
+
+We ran PCA on the same 25 standardized variables used for clustering, so the two can be compared directly.
+
+### Which components?
+
+```{r}
+#| label: pca-which
+sum(pca_var$eigenvalue > 1)
+```
+
+PC1 alone explains 64.7% of the variance, and PC2 adds only 7.8% (72.5% together). The scree plot bends right after PC1. Four components have an eigenvalue above 1, and together they explain 82.2%. We'd keep **PC1 and PC2** for visualizing the clusters. PC1 carries most of the information, and PC2 adds a smaller but interpretable second direction (see below). If we wanted the components as inputs to another model, the eigenvalue \> 1 rule suggests keeping PC1–PC4.
+
+### Loading/biplot
+
+```{r}
+#| label: pca-loadings
+pca_load <- as_tibble(clust_pca$rotation[, 1:2], rownames = "variable")
+
+pca_load |>
+  pivot_longer(c(PC1, PC2), names_to = "component", values_to = "loading") |>
+  ggplot(aes(x = loading, y = reorder(variable, loading))) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(~ component) +
+  labs(title = "Loadings on the first two principal components",
+       x = "Loading", y = "Variable")
+```
+
+```{r}
+#| label: pca-biplot
+pca_scores <- as_tibble(clust_pca$x[, 1:2])
+arrow_scale <- 0.8 * max(abs(as.matrix(pca_scores))) /
+  max(abs(as.matrix(pca_load[, c("PC1", "PC2")])))
+
+ggplot() +
+  geom_point(data = pca_scores, aes(x = PC1, y = PC2), alpha = 0.3) +
+  geom_segment(data = pca_load,
+               aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               arrow = arrow(length = unit(0.15, "cm")), color = "firebrick") +
+  geom_text(data = pca_load,
+            aes(x = PC1 * arrow_scale * 1.1, y = PC2 * arrow_scale * 1.1, label = variable),
+            size = 2.5, color = "firebrick") +
+  labs(title = "PCA biplot (PC1 vs PC2)", x = "PC1", y = "PC2")
+```
+
+**PC1 is overall development.** Almost every variable loads on it with a similar weight (about ±0.2). On the positive side are HDI, GDP, income, health spending, internet, life expectancy, education, median age, CO2, sanitation, water and electricity access. On the negative side are child and maternal mortality, children per woman, traffic deaths, poverty and murder rate. Because so many variables move together, one component explains 65% of the variance.
+
+**PC2 is a smaller contrast within countries at similar development levels.** It is high for labor force participation, alcohol per person, suicide rate (loadings around 0.4), the corruption index (about 0.28) and poverty rate. It is low for electricity, water and sanitation access and internet use. The corruption index loads more on PC2 than on PC1, so clean government is not just another measure of wealth.
+
+The sign of each component is arbitrary; only the directions relative to each other matter.
+
+### Compare to clusters
+
+```{r}
+#| label: pca-clusters
+clust_scores <- clust_data |>
+  select(name, freedom_status, cluster) |>
+  bind_cols(as_tibble(clust_pca$x[, 1:2]))
+
+ggplot(clust_scores, aes(x = PC1, y = PC2, color = cluster, shape = freedom_status)) +
+  geom_point(size = 2.5, alpha = 0.8) +
+  labs(title = "k-means clusters and freedom status on the first two PCs",
+       x = "PC1", y = "PC2", color = "Cluster", shape = "Freedom status")
+```
+
+The two clusters split cleanly along **PC1**. Cluster 1 is on the left (lower development) and cluster 2 is on the right, with almost no overlap. This confirms that k-means found the development dimension.
+
+Freedom status follows a different pattern. Free countries (circles) sit mostly at the far right and toward the top of the plot (high PC1 and high PC2). Not Free countries (triangles) appear in both clusters. Within cluster 2, many sit at the bottom (low PC2), even though they are as developed as some Free countries. So within the higher-income group, freedom status lines up more with **PC2** than with PC1.
+
+**Comparison with the classification model:** this agrees with the random forest. Its most important variable, the corruption index, loads mostly on PC2, while its wealth variables (health spending, income, CO2) load on PC1. The model needs both directions to tell the classes apart, while k-means only uses the strongest one (PC1). That explains why the clusters match development but not freedom, and why the random forest still confuses some Not Free countries with Free ones.
+
+**Questions this raises:** what separates the developed Not Free countries at the bottom of cluster 2 from Free countries at similar income levels? Would k = 3 split them off? And how much of the corruption index's link to freedom is real rather than a result of how both indexes are built?
+
+## Your question
+
+Come up with at least one other question that could be answered by your data using a machine learning technique(not just a visualiation/statistics). You may use any technique you did not use in the previous parts of the project and are welcome to choose to learn a new machine learning technique that we did not cover in class. Explain what the results mean, evaluate the preformance quality of whatever technique you used, and what questions you have about the data from the results.
+
+**Question:** Does including social and political factors improve the prediction of a country's happiness score compared to using economic factors alone?
+
+We decided to use ridge regression to answer this question. Ridge regression is similar to lasso regression, but instead of removing predictors, it shrinks their coefficients to reduce overfitting. We will compare two models to determine whether including social and political factors improves prediction accuracy.
+
+```{r}
+happy_data <- gapminder_raw |>
+  filter(!is.na(name), gdp > 0, daily_income > 0) |>
+  mutate(log10_gdp = log10(gdp),
+         log10_income = log10(daily_income),
+         freedom_status = as.factor(freedom_status)) |>
+  select(happiness, log10_gdp, log10_income,
+         poverty_rate, gini, corruption_index,
+         education_index, life_exp, water_access,
+         freedom_status) |>
+  drop_na()
+
+nrow(happy_data)
+
+set.seed(380)
+happy_split <- initial_split(happy_data, prop = 0.8)
+happy_train <- training(happy_split)
+happy_test <- testing(happy_split)
+```
+
+```{r}
+ridge_spec <- linear_reg(penalty = tune(), mixture = 0) |>
+  set_engine("glmnet")
+
+econ_rec <- recipe(
+  happiness ~ log10_gdp + log10_income + poverty_rate + gini,
+  data = happy_train) |>
+  step_normalize(all_numeric_predictors())
+
+full_rec <- recipe(happiness ~ ., data = happy_train) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+econ_wf <- workflow() |>
+  add_model(ridge_spec) |>
+  add_recipe(econ_rec)
+
+full_wf <- workflow() |>
+  add_model(ridge_spec) |>
+  add_recipe(full_rec)
+```
+
+```{r}
+set.seed(380)
+happy_folds <- vfold_cv(happy_train, v = 10)
+
+happy_grid <- grid_regular(
+  penalty(range = c(-3, 1)), levels = 50)
+
+econ_tune <- tune_grid(econ_wf,
+                       resamples = happy_folds,
+                       grid = happy_grid)
+
+full_tune <- tune_grid(full_wf,
+                       resamples = happy_folds,
+                       grid = happy_grid)
+
+autoplot(econ_tune)
+autoplot(full_tune)
+
+show_best(econ_tune, metric = "rmse")
+show_best(full_tune, metric = "rmse")
+```
+
+```{r}
+econ_best <- select_best(econ_tune, metric = "rmse")
+full_best <- select_best(full_tune, metric = "rmse")
+
+econ_best
+full_best
+
+econ_fit <- finalize_workflow(econ_wf, econ_best) |>
+  fit(data = happy_train)
+
+full_fit <- finalize_workflow(full_wf, full_best) |>
+  fit(data = happy_train)
+
+econ_fit
+full_fit
+```
+
+```{r}
+econ_train <- augment(econ_fit, new_data = happy_train)
+econ_test <- augment(econ_fit, new_data = happy_test)
+
+full_train <- augment(full_fit, new_data = happy_train)
+full_test <- augment(full_fit, new_data = happy_test)
+
+happy_results <- bind_rows(
+  metrics(econ_train, truth = happiness, estimate = .pred) |>
+    mutate(model = "Economic", data = "Train"),
+  metrics(econ_test, truth = happiness, estimate = .pred) |>
+    mutate(model = "Economic", data = "Test"),
+  metrics(full_train, truth = happiness, estimate = .pred) |>
+    mutate(model = "Expanded", data = "Train"),
+  metrics(full_test, truth = happiness, estimate = .pred) |>
+    mutate(model = "Expanded", data = "Test")
+) |>
+  select(model, data, .metric, .estimate) |>
+  pivot_wider(names_from = .metric,
+              values_from = .estimate)
+
+happy_results
+```
+
+```{r}
+bind_rows(
+  econ_test |> mutate(model = "Economic"),
+  full_test |> mutate(model = "Expanded")
+) |>
+  ggplot(aes(x = happiness, y = .pred)) +
+  geom_point(color = "steelblue") +
+  geom_abline(linetype = "dashed") +
+  facet_wrap(~ model) +
+  labs(title = "Predicted vs Actual Happiness",
+       x = "Actual Happiness",
+       y = "Predicted Happiness")
+```
+
+**What do results mean?** The economic model performed better than the expanded model, with a testing RMSE of 5.20 compared to 5.83 and an R² of 0.856 compared to 0.832. Both models also had very similar cross-validation RMSE values of 7.60 and 7.64. This suggests that adding social and political factors did not improve prediction accuracy. One possible explanation is that economic variables already capture some of the information provided by the additional predictors. Both models had lower testing errors than training errors, showing no clear signs of overfitting. The predicted versus actual happiness graphs also show that both models made accurate predictions. The economic model was more effective while using fewer predictors.
+
+**Questions about the data:** We would be interested in exploring whether factors such as mental health and work-life balance would improve happiness predictions. We also wonder whether the relationship between income and happiness differs across regions.
+
+## Additional EDA
+
+### Additional EDA for regression
+
+Make some visualizations of the relationship between the selected/most important variables in your model. Make sure to describe your graphs.
+
+Goal: Represent the most interesting parts of the relationship possible. This will probably require making a number of graphs and picking the best one. You'll want to use this best one in your paper. \### Additional EDA for classification Make some visualizations of the relationship between the selected/most important variables in your model. Make sure to describe your graphs. You may want to compute some statistics as well.
+
+Goal: Represent the most interesting parts of the relationship possible. This will probably require making a number of graphs and picking the best one. You'll want to use this best one in your paper.
+
+### Other additional EDA (optional)
+
+This is a space for additional EDA that is related to your clustering/PCA or additional question. Make sure to describe your graphs. You may want to compute some statistics as well.
+
+## Conclusions and unanswered questions
+
+What was the best discovery you made about the data?
+
+What questions do you wish the data could have answered that you did not yet explore?
